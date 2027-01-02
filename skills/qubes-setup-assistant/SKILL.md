@@ -171,7 +171,7 @@ Codified from steps that drove real migrations. Every generated step should:
 5. **Print a `ROLLBACK:` line** for any state-changing step — the exact command to undo it, echoed at the end where it's on screen the moment something looks wrong.
 6. **No silent privilege.** Steps run as root via `--user root`; a `sudo` prefix in-script is redundant there (Trap 2) and only misleads a reviewer about where privilege comes from. If a step must switch users (`sudo -u postgres`), that's meaningful — keep it, and only it.
 7. **Idempotent at the step boundary, or say so.** Re-running a step should be safe; if it isn't, the header comment says "run once" and why.
-8. **Secrets never in output.** Follow Pattern C: generate inside the target, ship via file redirect, shred both copies. A step's `.out` lands back on the work qube where the agent reads it — treat everything a step prints as agent-visible by design.
+8. **Secrets never in output.** Follow Pattern C: generate inside the target, ship via file redirect, shred both copies. For a secret that the human already holds, follow Pattern G. A step's `.out` lands back on the work qube where the agent reads it — treat everything a step prints as agent-visible by design.
 9. **End with a one-line verdict** — `RESULT: OK` or `RESULT: FAILED <why>` — and exit non-zero on failure. `qctl` appends its own `[qctl] END … rc=<n>` footer after it; the two lines together are what the agent (or its watcher) reads first.
 10. **Nested `qvm-run` passes `--no-gui`** (Trap 9) wherever a step probes another qube, so a qube with a stuck GUI session cannot hang the step; where the qube may be unresponsive altogether, wrap the probe in `timeout`.
 
@@ -201,7 +201,7 @@ By design. Both **VM → dom0** and **dom0 → VM** clipboard transfer are block
   qvm-run --no-gui --pass-io <dest-vm> 'cat > /home/user/QubesIncoming/dom0/x.txt' < /tmp/x.txt
   ```
 
-Never say "copy the output and paste it into your password manager" without acknowledging this trap and giving the workaround.
+Never say "copy the output and paste it into your password manager" without acknowledging this trap and giving the workaround. To get a secret from a password manager into a target qube, use Pattern G.
 
 ### Trap 4 — `qubes-bind-dirs` requires BOTH a config file AND a backing dir
 
@@ -299,6 +299,8 @@ When a script must generate a secret (random password, key) inside a target qube
 3. Ship `/tmp/x.txt` to a trusted extraction VM via redirect-into-qvm-run (see Trap 3 workaround).
 4. Extract there into the password manager.
 5. `shred -u` both copies.
+
+For the other direction, a secret that the human already has, see Pattern G.
 
 ### Pattern D — Build-time firewall ≠ steady-state firewall
 
@@ -475,6 +477,101 @@ su -c id           # must prompt or refuse
 None may reach `uid=0` without authentication; prompting or refusing is safe. Repeat this check after every boot when using the per-qube route and after every template/core-agent update. Steps are the same whether the value being defended is "agent has the shell" or "DB has the data."
 
 **Don't skip this on the reasoning "but it has no network listener."** Defense in depth here is about *what an in-qube escalation gets you*, not the probability of getting in.
+
+### Pattern G — A secret the human already holds: read it through dom0, pipe it into the target
+
+Pattern C covers a secret that is made inside the target and has to come out. This is the other direction: the human already has the secret, such as an API key from a provider's web page or a token in a password manager, and a target qube needs it. The agent must not see it.
+
+Do not send the human into a terminal of the target qube to paste it. On a minimal template that terminal is a bare xterm, and getting a paste from another qube into a hidden prompt there is where this goes wrong. Pasting into dom0 is no way out, because the inter-qube clipboard does not reach it (Trap 3).
+
+Instead, agree with the human on a qube and a file name. The human saves the secret in that file, in the qube where the password manager runs, and then runs one more step like every other: `bash ~/qctl dom0 <step>`. The step pipes the content to a small script in the target, the receiver, and then offers to delete the file.
+
+The dom0 step:
+
+```bash
+QCTL_TARGET=dom0
+# ... the rest of the target-guard preamble ...
+set -uo pipefail; set +x; export LC_ALL=C
+SRC=<password-manager-qube>; FILE=<absolute-path>      # one line, only the secret
+VM=<target-vm>; RECEIVER=/rw/config/<service>/set-secret
+inq()  { timeout 60 qvm-run --no-gui --no-autostart --pass-io "$@"; }
+cap()  { head -c 4100 | tr '\000' '?'; }     # no qube can fill the memory of dom0, and no NUL byte vanishes unnoticed
+say()  { echo "$*"; echo "$*" > /dev/tty; }
+fail() { say "RESULT: FAILED $*"; exit 1; }
+{ : > /dev/tty; } 2>/dev/null || { echo "RESULT: FAILED no terminal to ask in"; exit 1; }
+say "Sends the secret in $FILE in $SRC to $VM"
+inq "$VM" "test -x '$RECEIVER'" </dev/null >/dev/null 2>&1 || fail "$VM is not running, or has no receiver"
+
+# The dot protects the line ends from $(...), so that a second line is noticed even if it is empty.
+secret=$(inq "$SRC" "head -c 4100 ${FILE@Q}" </dev/null 2>/dev/null | cap && echo .) || fail "cannot read $FILE in $SRC"
+secret=${secret%.}; secret=${secret%$'\n'}; secret=${secret%$'\r'}
+case "$secret" in ''|*[!A-Za-z0-9._~+/=-]*) fail "$FILE is not one line with only a token in it" ;; esac
+[ "${#secret}" -le 4096 ] || fail "$FILE is too long"
+
+answer=$(printf '%s\n' "$secret" | inq "$VM" "$RECEIVER" 2>/dev/null | cap); rc=$?
+unset secret
+[[ "$rc:$answer" =~ ^1:NOT\ SAVED:\ (bad\ input|HTTP\ [0-9]{3}|cannot\ write)$ ]] && fail "$answer"
+[ "$rc:$answer" = 0:SAVED ] || fail "no clear answer (exit $rc). $VM may have the new secret or still the old one, so check there first"
+say "ROLLBACK: qvm-run --no-gui $VM 'rm -f ~/.config/<service>/env'   (an earlier secret is not kept)"
+
+printf 'Saved. Delete %s in %s now? [y/N] ' "$FILE" "$SRC" > /dev/tty; read -r yes < /dev/tty
+if [ "$yes" = y ] && inq "$SRC" "shred -u ${FILE@Q}" </dev/null >/dev/null 2>&1; then say "the file is deleted"
+else say "NOTE: delete $FILE in $SRC yourself"; fi
+say "RESULT: OK $VM has the secret"
+```
+
+The receiver in the target, here for an API key that its provider can check:
+
+```bash
+#!/bin/bash
+# Answers SAVED with exit 0, or NOT SAVED and one of three reasons with exit 1. Nothing else.
+set -u; umask 077; export LC_ALL=C
+F=$HOME/.config/<service>/env; new=
+trap '[ -z "$new" ] || rm -f "$new"' EXIT
+no() { echo "NOT SAVED: $1"; exit 1; }
+IFS= read -r secret || no "bad input"      # no line end: the transfer was cut short
+case "$secret" in ''|*[!A-Za-z0-9._~+/=-]*) no "bad input" ;; esac
+code=$(printf 'Authorization: Bearer %s\n' "$secret" \
+  | curl -s -o /dev/null -m 20 -w '%{http_code}' -H @- https://<provider>/<cheap-authenticated-path>) || code=000
+[ "$code" = 200 ] || no "HTTP $code"
+{ mkdir -p "$(dirname "$F")" && new=$(mktemp "$F.XXXXXX") && printf 'API_KEY=%s\n' "$secret" > "$new" \
+  && mv -fT "$new" "$F"; } 2>/dev/null || no "cannot write"
+echo "SAVED"
+```
+
+What makes it work:
+
+- **The qube and the file are fixed in the step,** where the review sees them, and the step never asks for them. The agent learns these two names, not the content. At a prompt for them somebody would sooner or later enter the secret itself, and it would become an argument of `qvm-run`.
+- **Talk to the human on `/dev/tty`, not on stdin and stdout.** `qctl` runs a dom0 step with stdin from `/dev/null` and collects its stdout and stderr in a file. A plain `read` gets nothing, and a prompt shows up only when the step is over. `/dev/tty` is the human's terminal in both directions, and what is written only there does not reach `<step>.out`.
+- **Pipes and shell variables only.** `printf` is a shell builtin, so the secret is in no process list. As an argument of `qvm-run`, `curl` or `env` it would be. No temporary file in dom0, no `set -x`, and no here-string with the secret, since bash may write one to a temporary file.
+- **Nothing that a qube prints is passed on.** The step compares the whole answer with the few that it knows, and throws away all other output. An error message then cannot carry the secret into `<step>.out`, and the target cannot send escape sequences to the dom0 terminal: `qvm-run` filters those only when it writes to a terminal itself, not into a pipe or `$(...)`.
+- **Only exit 0 together with `SAVED` counts as saved.** Before that, the step does not offer to delete the file. After a timeout or a lost connection the secret may or may not be saved, and the step says so.
+- **The target tests the secret before it saves it,** so a key that the provider refuses never replaces a working one. Choose an address that really refuses: some answer 200 to any key. The target needs network access to the provider for this, which a deny-all qube (Pattern D) does not have.
+- **The form is checked too.** The character set is that of a bearer token. It needs no quoting in the saved file, with one exception: a shell that reads the file expands a `~` at the start of the value. Widen it in both scripts for other kinds of secrets, and then look at how the service reads the file.
+- **Two secrets in one step:** take them from two lines of the same file, and say in the step which goes first. Check the number of lines and the form of each value. Name the line that is wrong, never its content.
+
+Install the receiver in an earlier step, with mode 755, in a directory that only root can write to (for example under `/rw/config`), so that the account cannot edit or replace it. This holds only without passwordless root (Pattern F). It does not protect the secret from code that already runs as that account: such code can read the saved file, and can change what the receiver finds in its `PATH`. The receiver runs as the qube's default user. For another account, write `inq --user <account> "$VM" …` in the calls to the target, and add the same option to the `ROLLBACK:` line.
+
+**Verify both ways** (step-script convention 4). Negative, before the first real secret: run the step with an invented one, which must end in `NOT SAVED: HTTP 401` or whatever the provider answers to a wrong key. Positive: the saved file has mode 600 and the right owner, and one real call with the secret works. Then search the service's logs and results for the secret, in a step inside the target. Give it to `grep` on stdin, not as an argument, and never print the match. A search that could not read the secret or one of the logs is a failure, not a clean result:
+
+```bash
+s=$(cut -d= -f2- <saved-file>) && [ -n "$s" ] || { echo "RESULT: FAILED cannot read the saved secret"; exit 1; }
+printf '%s\n' "$s" | grep -rqF -f - <log-dir>
+case $? in
+  1) echo "RESULT: OK the secret is not in the logs" ;;
+  0) echo "RESULT: FAILED the secret is in the logs"; exit 1 ;;
+  *) echo "RESULT: FAILED could not read all the logs"; exit 1 ;;
+esac
+```
+
+Write both paths in full: the step runs as root, so `~` is not the account's home.
+
+**Rehearse with an invented secret before dispatch,** against a fake `qvm-run` and in a pseudo-terminal, because `/dev/tty` is what differs from every other step.
+
+What this does not do:
+
+- The secret passes through the memory of a dom0 shell. It is in no file there, but if you rule dom0 out for secrets altogether, use another route, such as `qvm-copy` from the qube that holds the secret straight to the target.
+- A plaintext copy stays in the source qube until it is deleted. Use the password manager's qube for it, and delete it before the next backup. If that qube has other accounts, create the file in a directory with mode 700. A file under `/dev/shm` is in no backup, and is gone when the qube shuts down. The work qube is the wrong place: the agent has a shell there.
 
 ## When to push back on the user
 
